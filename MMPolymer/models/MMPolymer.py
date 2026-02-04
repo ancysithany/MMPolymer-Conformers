@@ -184,6 +184,14 @@ class MMPolymerModel(BaseUnicoreModel):
             nn.SiLU(),
             nn.Linear(1024, 1)
         )
+        
+        # NEW: Attention pooling for multi-conformer aggregation
+        # Aggregates multiple conformer embeddings into single molecule representation
+        self.conformer_attention = nn.Sequential(
+            nn.Linear(512, 128),
+            nn.Tanh(),
+            nn.Linear(128, 1)
+        )
 
         if args.masked_token_loss > 0:
             self.lm_head = MaskLMHead(
@@ -224,6 +232,87 @@ class MMPolymerModel(BaseUnicoreModel):
         if classification_head_name is not None:
             features_only = True
 
+        # NEW: Detect input shape to determine single vs multi-conformer mode
+        # src_coord: [B, N, 3] → single conformer (existing behavior)
+        # src_coord: [B, C, N, 3] → multi-conformer (new conformation-aware path)
+        is_multi_conformer = (src_coord.dim() == 4)
+        
+        if is_multi_conformer:
+            # Multi-conformer path: process each conformer separately
+            batch_size, num_conformers, num_atoms, _ = src_coord.shape
+            
+            # Store original batch inputs
+            original_tokens = src_tokens
+            original_distance = src_distance
+            original_edge_type = src_edge_type
+            
+            # Lists to collect conformer embeddings
+            conformer_space_outputs = []
+            
+            # Loop over conformers using shared 3D encoder
+            for conf_idx in range(num_conformers):
+                # Extract single conformer: [B, N, 3]
+                conf_coord = src_coord[:, conf_idx, :, :]
+                
+                # Process this conformer through 3D encoder
+                padding_mask = original_tokens.eq(self.padding_idx)
+                if not padding_mask.any():
+                    padding_mask = None
+                x = self.embed_tokens(original_tokens)
+                
+                def get_dist_features(dist, et):
+                    n_node = dist.size(-1)
+                    gbf_feature = self.gbf(dist, et)
+                    gbf_result = self.gbf_proj(gbf_feature)
+                    graph_attn_bias = gbf_result
+                    graph_attn_bias = graph_attn_bias.permute(0, 3, 1, 2).contiguous()
+                    graph_attn_bias = graph_attn_bias.view(-1, n_node, n_node)
+                    return graph_attn_bias
+                
+                graph_attn_bias = get_dist_features(original_distance, original_edge_type)
+                (
+                    encoder_rep,
+                    encoder_pair_rep,
+                    delta_encoder_pair_rep,
+                    x_norm,
+                    delta_encoder_pair_rep_norm,
+                ) = self.encoder(x, padding_mask=padding_mask, attn_mask=graph_attn_bias)
+                
+                # Extract CLS embedding for this conformer and project
+                space_output = self.space_layer(encoder_rep)
+                conformer_space_outputs.append(space_output[:, 0, :])  # [B, 512]
+            
+            # Stack conformer embeddings: [B, C, 512]
+            conformer_embeddings = torch.stack(conformer_space_outputs, dim=1)
+            
+            # Attention pooling to aggregate conformers
+            # Compute attention weights over conformers
+            attn_weights = self.conformer_attention(conformer_embeddings)  # [B, C, 1]
+            attn_weights = F.softmax(attn_weights, dim=1)  # Normalize over conformer dimension
+            
+            # Aggregate: weighted sum of conformer embeddings
+            aggregated_space_output = torch.sum(conformer_embeddings * attn_weights, dim=1)  # [B, 512]
+            
+            # Process 1D SMILES (same for all conformers)
+            seq_rep = self.PretrainedModel(input_ids=src_input_ids, attention_mask=src_attention_mask).last_hidden_state
+            seq_output = self.seq_layer(seq_rep)
+            
+            # Combine 1D and aggregated 3D representations
+            mol_output = torch.cat((seq_output[:, 0, :], aggregated_space_output), dim=-1)
+            logits = self.classification_head(mol_output)
+            
+            # Return compatible output format
+            return (
+                logits,
+                None,  # encoder_distance (not used in multi-conformer)
+                None,  # encoder_coord (not used in multi-conformer)
+                None,  # x_norm (not used in multi-conformer)
+                None,  # delta_encoder_pair_rep_norm (not used in multi-conformer)
+                seq_output[:, 0, :],
+                aggregated_space_output,
+            )
+        
+        # Single-conformer path: existing behavior unchanged
         padding_mask = src_tokens.eq(self.padding_idx)
         if not padding_mask.any():
             padding_mask = None

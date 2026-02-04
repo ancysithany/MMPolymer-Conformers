@@ -35,6 +35,58 @@ class ConformerSampleDataset(BaseWrapperDataset):
         return self.__cached_item__(index, self.epoch)
 
 
+class MultiConformerSampleDataset(BaseWrapperDataset):
+    """
+    NEW: Multi-conformer sampling dataset
+    Samples K conformers per molecule for conformation-aware training
+    """
+    def __init__(self, dataset, seed, atoms, coordinates, num_conformers=4):
+        self.dataset = dataset
+        self.seed = seed
+        self.atoms = atoms
+        self.coordinates = coordinates
+        self.num_conformers = num_conformers  # K conformers to sample
+        self.set_epoch(None)
+
+    def set_epoch(self, epoch, **unused):
+        super().set_epoch(epoch)
+        self.epoch = epoch
+
+    @lru_cache(maxsize=16)
+    def __cached_item__(self, index: int, epoch: int):
+        atoms = np.array(self.dataset[index][self.atoms])
+        assert len(atoms) > 0
+        
+        # Get all available conformers from the 'conformers' key
+        all_conformers = self.dataset[index][self.coordinates]
+        size = len(all_conformers)
+        
+        # Deterministically sample K conformers using numpy_seed
+        with data_utils.numpy_seed(self.seed, epoch, index):
+            if size >= self.num_conformers:
+                # Sample without replacement if we have enough conformers
+                sample_indices = np.random.choice(size, self.num_conformers, replace=False)
+            else:
+                # Sample with replacement if we need more conformers than available
+                sample_indices = np.random.choice(size, self.num_conformers, replace=True)
+        
+        # Stack sampled conformers into [K, N, 3] array
+        coordinates = np.stack([all_conformers[idx] for idx in sample_indices], axis=0)
+        
+        input_ids = self.dataset[index]["input_ids"]
+        attention_mask = self.dataset[index]["attention_mask"]
+        
+        return {
+            "atoms": atoms,
+            "coordinates": coordinates.astype(np.float32),  # Shape: [K, N, 3]
+            "input_ids": input_ids,
+            "attention_mask": attention_mask
+        }
+
+    def __getitem__(self, index: int):
+        return self.__cached_item__(index, self.epoch)
+
+
 class ConformerSamplePocketDataset(BaseWrapperDataset):
     def __init__(self, dataset, seed, atoms, coordinates, dict_name):
         self.dataset = dataset

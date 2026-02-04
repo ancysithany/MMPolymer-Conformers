@@ -541,8 +541,12 @@ def inner_smi2coords(content):
     atoms[pair_1_star] = '*'
     atoms[pair_2_star] = '*'
     
+    # NEW: Store all generated conformers for conformation-aware training
+    # 'conformers': List of all generated 3D conformers (List[np.ndarray] of shape [N, 3])
+    # 'coordinates': Kept as-is for backward compatibility (same as 'conformers')
     return {'atoms': atoms, 
-    'coordinates': coordinate_list, 
+    'coordinates': coordinate_list,  # Backward compatibility: existing key unchanged
+    'conformers': coordinate_list,   # NEW: Explicit conformer-aware storage
     'mol':mol, 'smi': smi, 'origin_smi': content[0], 'star_pair': star_pair_list, 'scaffold': scaffold}
 
 
